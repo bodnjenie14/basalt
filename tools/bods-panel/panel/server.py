@@ -70,6 +70,25 @@ FOLDERS = {"models": MODELS_DIR, "data": DATA, "panel": PANEL_DIR, "logs": LOGS_
            "basalt_app": BASALT_APP, "basalt_models": BASALT_MODELS}
 BASALT_HF = "https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt"
 BASALT_CTX = [65536, 131072, 262144]
+# The user's intent for Basalt: present = keep it running (and auto-restart after
+# a crash), absent = it was stopped on purpose, never auto-start it.
+BASALT_MARKER = r"G:\qwen\basalt\.should-run"
+# Published Basalt packs the Get more page offers.  `local` only means the pack
+# has been used on this PC before; the live ready flag comes from G:\qwen\basalt\models.
+BASALT_AVAILABLE = [
+    {"name": "Qwen4-35B-A3B Uncensored NVFP4",
+     "repo": "Shockem/Qwen4-35B-A3B-Uncensored-NVFP4-Basalt",
+     "file": "Qwen4-35B-A3B-Uncensored-NVFP4.basalt", "size_gb": 43.58,
+     "local": True},
+    {"name": "Qwen4-35B-A3B NVFP4",
+     "repo": "kaushikvira/Qwen4-35B-A3B-nvfp4-basalt",
+     "file": "Qwen4-35B-A3B-NVFP4.basalt", "size_gb": 32.0,
+     "local": False},
+    {"name": "Qwen3.8-Flash-Next NVFP4-DQ6_K",
+     "repo": "jesdga/Qwen3.8-Flash-Next-Basalt",
+     "file": "Qwen3.8-FN-NVFP4-DQ6_K.basalt", "size_gb": 122.64,
+     "local": True},
+]
 # Published Flash-Next pack sizes (GiB, on the card).  A file below 97% of its
 # size is still downloading; Start refuses it.
 BASALT_PACK_SIZES = [
@@ -102,7 +121,7 @@ DEFAULTS = {"kv": "int8", "mtp": "off", "vision": "off", "parallel": 1,
             "basalt_ple_io": "direct", "basalt_ple_inflight": 256,
             "basalt_cache_disk": 0, "basalt_idle_sleep": 0,
             "basalt_host": "127.0.0.1", "basalt_port": 8080,
-            "basalt_api_key": ""}
+            "basalt_api_key": "", "basalt_autostart": True}
 
 ADV = {
     "kv": (("int8", "q4_0"), "int8"),
@@ -543,6 +562,8 @@ def _clean_setting(key, value, model_key):
         return v if v in (0.0, 0.5) else None
     if key == "basalt_resident":
         return _bool_value(value)
+    if key == "basalt_autostart":
+        return _bool_value(value)
     if key == "basalt_vram_reserve":
         return _whole(value, 256, 65536)
     if key == "basalt_ple_io":
@@ -729,6 +750,63 @@ def basalt_packs_payload():
     return {"backend": s.get("backend", "basalt"), "models_dir": folder,
             "configured": os.path.basename(configured) if configured else None,
             "packs": packs}
+
+
+def basalt_available_payload():
+    """The Get more card: the published packs plus this PC's ready flag.
+
+    ready comes from the same scan as /api/backend/packs (a pack is ready when
+    its .basalt file exists and is at least 97% of its published size).
+    """
+    packs = basalt_packs_payload()
+    by_file = {}
+    for p in packs["packs"]:
+        by_file[p["file"].lower()] = p
+    folder = packs["models_dir"]
+    rows = []
+    for item in BASALT_AVAILABLE:
+        row = dict(item)
+        p = by_file.get(item["file"].lower())
+        row["ready"] = bool(p and p.get("complete"))
+        row["size_on_disk_gb"] = p["size_gb"] if p else 0.0
+        row["configured"] = bool(p and p.get("configured"))
+        row["install_cmd"] = "hf download %s %s --local-dir %s" % (
+            item["repo"], item["file"], folder)
+        row["hf"] = "https://huggingface.co/" + item["repo"]
+        rows.append(row)
+    return {"backend": packs.get("backend"), "models_dir": folder,
+            "ready": any(r["ready"] for r in rows), "packs": rows}
+
+
+def strata_installed_keys():
+    """Strata models whose first shard is on disk (the Models switch needs one to offer Strata)."""
+    out = []
+    for m in MODELS:
+        shard = m.get("shard1")
+        if shard and os.path.isfile(os.path.join(m["path"], shard)):
+            out.append(m["key"])
+    return out
+
+
+def basalt_marker_set(on):
+    """Create or remove G:\\qwen\\basalt\\.should-run.  Never raises."""
+    try:
+        if on:
+            folder = os.path.dirname(BASALT_MARKER)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            with open(BASALT_MARKER, "a", encoding="utf-8"):
+                pass
+        elif os.path.isfile(BASALT_MARKER):
+            os.remove(BASALT_MARKER)
+        return True
+    except OSError:
+        return False
+
+
+# When Basalt was last spawned.  A fresh start needs minutes to load its pack,
+# so the watchdog gives every spawn this grace period before it calls it down.
+_BASALT_SPAWN_AT = 0.0
 
 
 def resolve_pack(raw, settings=None):
@@ -950,6 +1028,7 @@ def backend_status_payload():
             dirs[key + "_exists"] = os.path.isfile(path)
     return {"backend": s.get("backend", "basalt"), "up": bool(health is not None or ok),
             "url": url, "health": health, "models": models,
+            "strata_models": strata_installed_keys(),
             "model_ids": [m.get("id") for m in models if m.get("id")], "pack": pack,
             "dirs": dirs, "problems": problems,
             "server": {"host": s.get("basalt_host"), "port": s.get("basalt_port")},
@@ -1030,6 +1109,8 @@ def basalt_start_payload(body):
                                  creationflags=flags, env=child_env)
     except Exception as e:  # noqa: BLE001
         return {"error": "spawn-failed", "detail": str(e)}, 500
+    global _BASALT_SPAWN_AT
+    _BASALT_SPAWN_AT = time.time()
     return {"started": True, "pid": p.pid, "pack": os.path.basename(pack),
             "context": s["basalt_ctx"], "url": url, "config": s["basalt_config"],
             "log": BASALT_LOG}, 202
@@ -1069,6 +1150,71 @@ def basalt_stop():
         time.sleep(0.5)
     return {"stopped": True, "taskkill_rc": task_rc, "python_rc": python_rc,
             "python_killed": killed}
+
+
+def _basalt_log(text):
+    """Append one watchdog line to G:\\qwen\\logs\\basalt.log."""
+    try:
+        os.makedirs(os.path.dirname(BASALT_LOG), exist_ok=True)
+        with open(BASALT_LOG, "a", encoding="utf-8") as f:
+            f.write(text.rstrip("\n") + "\n")
+    except OSError:
+        pass
+
+
+def basalt_watchdog(interval=15, backoff=60, spawn_grace=240):
+    """Auto-restart Basalt after a crash, only while the user's marker exists.
+
+    backend=basalt + basalt_autostart + .should-run + two down checks in a row
+    -> basalt_start_payload({}) once.  A failed start backs off 60s.  With no
+    marker it never acts.  The 240s spawn grace keeps a slow pack load from
+    being mistaken for a dead engine.
+    """
+    misses = 0
+    retry_after = 0.0
+    try:
+        s0 = load_settings()
+        _basalt_log("=== autostart watchdog armed: every %ds, backend=%s, autostart=%s, marker %s ==="
+                    % (interval, s0.get("backend"), s0.get("basalt_autostart"),
+                       "present" if os.path.isfile(BASALT_MARKER) else "absent"))
+    except Exception:  # noqa: BLE001
+        pass
+    while True:
+        time.sleep(interval)
+        try:
+            s = load_settings()
+            if s.get("backend") != "basalt" or not s.get("basalt_autostart"):
+                misses = 0
+                continue
+            if not os.path.isfile(BASALT_MARKER):
+                misses = 0
+                continue
+            now = time.time()
+            if now < retry_after:
+                continue
+            if now - _BASALT_SPAWN_AT < spawn_grace:
+                misses = 0
+                continue
+            if backend_up(s):
+                misses = 0
+                continue
+            misses += 1
+            if misses < 2:
+                continue
+            misses = 0
+            _basalt_log("=== autostart %s: backend down, starting Basalt (marker present) ==="
+                        % time.strftime("%Y-%m-%d %H:%M:%S"))
+            payload, code = basalt_start_payload({})
+            if code in (200, 202):
+                _basalt_log("=== autostart: pid=%s pack=%s ==="
+                            % (payload.get("pid"), payload.get("pack")))
+            else:
+                retry_after = time.time() + backoff
+                _basalt_log("=== autostart failed (%s): %s - retry in %ds ==="
+                            % (code, json.dumps(payload)[:300], backoff))
+        except Exception as e:  # noqa: BLE001
+            retry_after = time.time() + backoff
+            _basalt_log("=== autostart error: %s - retry in %ds ===" % (e, backoff))
 
 
 def basalt_apply_panel(body, select=False):
@@ -2661,6 +2807,7 @@ PANEL = r"""<!doctype html>
         <button type="button" data-backend="basalt" aria-pressed="true">Basalt (default)</button>
         <button type="button" data-backend="strata" aria-pressed="false">Strata (fallback)</button>
       </div>
+      <p class="estnote" id="backend-strata-note" hidden>Strata fallback has no installed models.</p>
       <p class="estnote" id="backend-note">Basalt is the default backend: Blackwell-only, runs a .basalt pack. Strata stays available as the fallback.</p>
     </div>
     <div class="grid">
@@ -2784,6 +2931,11 @@ PANEL = r"""<!doctype html>
         <button class="btn primary" id="bcfg-save" type="button">Save engine settings</button>
         <span class="status" id="bcfg-status"></span>
       </div>
+      <div class="trow" style="margin-top:12px">
+        <span class="tname"><b>Auto-restart if it stops</b><br><span class="muted" style="font-size:11.5px">Watches <code>G:\qwen\basalt\.should-run</code> and restarts Basalt after a crash. Only starts what was started from here.</span></span>
+        <button class="btn" id="bcfg-autorestart" type="button" aria-pressed="true">Enabled</button>
+      </div>
+      <p class="estnote" id="bcfg-autostart-status"></p>
     </div>
 
     <div class="card" style="margin-top:16px">
@@ -2899,20 +3051,20 @@ PANEL = r"""<!doctype html>
   <section id="view-getmore" hidden>
     <div class="card" style="margin-bottom:16px">
       <div class="cardhead" style="margin-bottom:10px">
-        <span style="font-size:20px;font-weight:700;letter-spacing:.2px;text-transform:none;color:var(--ink)">Get more models</span>
+        <span style="font-size:20px;font-weight:700;letter-spacing:.2px;text-transform:none;color:var(--ink)">Strata offers (fallback)</span>
         <span class="badge" id="cat-count" data-s="idle">loading</span>
       </div>
       <div class="est" id="cat-chips"></div>
-      <p class="estnote">Downloads land in G:\qwen\strata. Every install runs with --no-start: it never starts a model.</p>
+      <p class="estnote">Strata downloads land in G:\qwen\strata. Every install runs with --no-start: it never starts a model. Install buttons need the Strata backend.</p>
     </div>
     <div class="card" style="margin-bottom:16px">
-      <div class="cardhead"><span>Basalt packs</span><span class="badge" id="basalt-offers-badge" data-s="idle">note</span></div>
+      <div class="cardhead"><span>Basalt packs</span><span class="badge" id="basalt-offers-badge" data-s="idle">loading</span></div>
       <div class="tablewrap"><table class="tbl">
-        <thead><tr><th>Pack</th><th class="n">Size</th><th>Note</th></tr></thead>
-        <tbody id="basalt-offers"><tr><td colspan="3" class="muted">Loading&hellip;</td></tr></tbody>
+        <thead><tr><th>Pack</th><th class="n">Size</th><th>On this PC</th><th>Commands</th></tr></thead>
+        <tbody id="basalt-offers"><tr><td colspan="4" class="muted">Loading&hellip;</td></tr></tbody>
       </table></div>
-      <p class="estnote">No install automation here: download a pack into <code>G:\qwen\basalt\models</code>, then pick it on Models.
-      Blackwell-only. <a id="basalt-hf" href="https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt" target="_blank" rel="noopener">Hugging Face: Qwen3.8-Flash-Next-Basalt</a></p>
+      <p class="estnote">Copy downloads one pack into <code id="basalt-models-dir">G:\qwen\basalt\models</code>; pick it on Models afterward. Nothing starts.
+      Blackwell-only. <a id="basalt-hf" href="https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt" target="_blank" rel="noopener">Hugging Face packs</a></p>
     </div>
     <div class="grid">
       <div class="models" id="cat-models"></div>
@@ -3184,7 +3336,7 @@ PANEL = r"""<!doctype html>
         </div>
 
         <div class="card" style="margin-bottom:16px">
-          <div class="cardhead"><span>Launch defaults</span><span class="badge" id="set-saved" data-s="idle">loaded</span></div>
+          <div class="cardhead"><span id="set-defaults-title">Launch defaults</span><span class="badge" id="set-saved" data-s="idle">loaded</span></div>
           <div class="advgrid" style="margin-top:0">
             <label class="fld">Backend<select id="set-backend"><option value="basalt">Basalt</option><option value="strata">Strata</option></select></label>
             <label class="fld">Model<select id="set-model"></select></label>
@@ -3196,7 +3348,7 @@ PANEL = r"""<!doctype html>
             <label class="fld">Effort<select id="set-effort"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
             <label class="fld">Idle unload<select id="set-idle"><option value="off">off</option><option value="60">1 min</option><option value="300">5 min</option><option value="900">15 min</option><option value="1800">30 min</option></select></label>
           </div>
-          <p class="estnote">Used when a start request does not name them.</p>
+          <p class="estnote" id="set-defaults-note">Used when a start request does not name them.</p>
           <div class="actions">
             <button class="btn primary" id="set-save" type="button">Save defaults</button>
             <span class="status" id="set-save-status"></span>
@@ -3269,6 +3421,7 @@ PANEL = r"""<!doctype html>
   let models = [], sel = null, ctxSel = 262144, currentTab = "models", sparkData = [], colabTimer = null;
   let backend = "basalt", basaltPacks = [], bpackSel = null, bctx = 131072, bStatus = null,
       bLoaded = false, bBackendTimer = null, monBBusy = false, sparkB = [];
+  let strataModels = null, basaltAutostart = true, basaltAvailable = null, setDefaultsModel = "";
   let agentsTimer = null, agentsLogTimer = null, agOn = true, agHealth = null,
       agErr = "", agJobs = [], agSel = null, agPeek = null, agCfg = null,
       agClientsData = null, agBusy = false, agDeepLoaded = false, agRefreshing = false,
@@ -3377,7 +3530,18 @@ PANEL = r"""<!doctype html>
     set("bcfg-host", s.basalt_host || "127.0.0.1");
     set("bcfg-port", s.basalt_port || 8080);
     set("bcfg-api-key", s.basalt_api_key || "");
+    basaltAutostart = s.basalt_autostart !== false;
+    applyBasaltAutostart(basaltAutostart);
     drawBasaltCtx(bctx);
+  }
+
+  function applyBasaltAutostart(on) {
+    basaltAutostart = !!on;
+    const b = $("bcfg-autorestart");
+    if (!b) return;
+    b.textContent = basaltAutostart ? "Enabled" : "Disabled";
+    b.title = basaltAutostart ? "Click to disable auto-restart" : "Click to enable auto-restart";
+    b.setAttribute("aria-pressed", String(basaltAutostart));
   }
 
   function drawBasaltCtx(want) {
@@ -3462,6 +3626,8 @@ PANEL = r"""<!doctype html>
     try {
       const d = await api("/api/backend/status");
       bStatus = d;
+      strataModels = Array.isArray(d.strata_models) ? d.strata_models : [];
+      drawBackendSwitch();
       const badge = $("backend-badge");
       if (badge) { badge.textContent = d.backend; badge.dataset.s = d.backend === "basalt" ? "ok" : "idle"; }
       const cfgPath = $("b-config-path"); if (cfgPath && d.dirs) cfgPath.textContent = d.dirs.config || "";
@@ -3533,6 +3699,50 @@ PANEL = r"""<!doctype html>
     });
   }
 
+  function drawBackendSwitch() {
+    const btn = document.querySelector('#backend-seg button[data-backend="strata"]');
+    const known = Array.isArray(strataModels);
+    const empty = known && !strataModels.length;
+    if (btn) {
+      btn.disabled = empty;
+      btn.title = empty ? "No Strata models are installed - install one from Get more first"
+                        : (known ? strataModels.length + " Strata model(s) installed" : "");
+    }
+    const note = $("backend-strata-note");
+    if (note) {
+      note.hidden = !(backend === "basalt" && empty);
+      note.textContent = "Strata fallback has no installed models.";
+    }
+    updateDefaultsScope();
+  }
+
+  function updateDefaultsScope() {
+    const isB = backend === "basalt";
+    const title = $("set-defaults-title");
+    if (title) title.textContent = "Launch defaults" + (isB ? " (Strata only)" : "");
+    const note = $("set-defaults-note");
+    if (!note) return;
+    if (isB) {
+      note.textContent = "Strata only - Basalt starts from the Engine settings card on Models. "
+        + "The saved Strata default" + (setDefaultsModel ? " (" + setDefaultsModel + ")" : "")
+        + " is kept but not used while Basalt is the backend.";
+    } else {
+      note.textContent = "Used when a start request does not name them.";
+    }
+  }
+
+  async function loadBackendInfo() {
+    try {
+      const d = await api("/api/backend/status");
+      bStatus = d;
+      strataModels = Array.isArray(d.strata_models) ? d.strata_models : [];
+    } catch (e) {
+      if (!Array.isArray(strataModels)) strataModels = [];
+    }
+    drawBackendSwitch();
+    return strataModels;
+  }
+
   function applyBackend(forceLoad) {
     const isB = backend === "basalt";
     $("strata-card").hidden = isB;
@@ -3547,6 +3757,8 @@ PANEL = r"""<!doctype html>
     $("side-hint").innerHTML = isB
       ? '<p><b>Basalt is the default backend.</b> Stop frees the server and its engine. The API stays at <code>127.0.0.1:8080/v1</code>; OpenCode uses the same URL.</p><p>Helper: <code>127.0.0.1:8099</code></p>'
       : '<p><b>Strata fallback.</b> Stop unloads the model and frees the RAM. The model API stays at <code>127.0.0.1:8080/v1</code>.</p><p>Helper: <code>127.0.0.1:8099</code></p>';
+    drawBackendSwitch();
+    if (catData) drawCatModels();
     if (isB) { if (forceLoad || !bLoaded) loadBasaltPage(); }
     else bLoaded = false;
   }
@@ -3554,6 +3766,14 @@ PANEL = r"""<!doctype html>
   async function setBackend(name) {
     if (name !== "basalt" && name !== "strata") return;
     if (name === backend) return;
+    if (name === "strata" && !(Array.isArray(strataModels) && strataModels.length)) {
+      await loadBackendInfo();
+    }
+    if (name === "strata" && Array.isArray(strataModels) && !strataModels.length) {
+      $("backend-note").textContent = "No Strata models are installed - install one from Get more first";
+      drawBackendSwitch();
+      return;
+    }
     try {
       const s = await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ backend: name }) });
@@ -4505,6 +4725,7 @@ PANEL = r"""<!doctype html>
   function applySettings(s) {
     $("set-theme").value = document.documentElement.dataset.theme === "light" ? "light" : "dark";
     $("set-backend").value = s.backend === "strata" ? "strata" : "basalt";
+    setDefaultsModel = s.default_model || "";
     drawSetModels(s.default_model);
     drawSetContexts($("set-model").value, s.default_context);
     $("set-kv").value = s.kv;
@@ -4513,6 +4734,7 @@ PANEL = r"""<!doctype html>
     $("set-parallel").value = String(s.parallel);
     $("set-effort").value = s.effort;
     $("set-idle").value = String(s.idle);
+    updateDefaultsScope();
   }
 
   function applyAutostart(on) {
@@ -4660,6 +4882,22 @@ PANEL = r"""<!doctype html>
       }
     };
     $("set-oc-check").onclick = loadSetOpencode;
+    $("bcfg-autorestart").onclick = async () => {
+      const b = $("bcfg-autorestart");
+      const st = $("bcfg-autostart-status");
+      b.disabled = true;
+      if (st) st.textContent = "Saving...";
+      try {
+        const s = await api("/api/settings", { method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ basalt_autostart: !basaltAutostart }) });
+        applyBasaltAutostart(s.basalt_autostart !== false);
+        if (st) st.textContent = "Saved " + new Date().toLocaleTimeString() + ".";
+      } catch (e) {
+        if (st) st.textContent = "Save failed: " + e.message;
+      }
+      b.disabled = false;
+    };
     document.querySelectorAll("#view-settings [data-folder]").forEach((b) => {
       b.onclick = async () => {
         const which = b.dataset.folder;
@@ -4743,7 +4981,9 @@ PANEL = r"""<!doctype html>
 
   function setInstallBusy(on) {
     catInstalling = !!on;
-    document.querySelectorAll("#cat-models [data-install]").forEach((b) => { b.disabled = catInstalling; });
+    document.querySelectorAll("#cat-models [data-install]").forEach((b) => {
+      b.disabled = catInstalling || backend === "basalt";
+    });
   }
 
   function drawCatModels() {
@@ -4796,7 +5036,8 @@ PANEL = r"""<!doctype html>
       copy.textContent = "Copy install command";
       const ins = document.createElement("button"); ins.className = "btn primary"; ins.type = "button";
       ins.textContent = "Install (download only)"; ins.dataset.install = "1";
-      ins.disabled = catInstalling;
+      ins.disabled = catInstalling || backend === "basalt";
+      ins.title = backend === "basalt" ? "Strata backend only" : "";
       const st = document.createElement("span"); st.className = "status"; st.textContent = m.reason;
       copy.onclick = async () => {
         const ok = await copyText(m.install_cmd);
@@ -4859,29 +5100,79 @@ PANEL = r"""<!doctype html>
   async function loadCatalog() {
     try {
       catData = await api("/api/catalog");
-      drawCatHeader(); drawCatFamilies(); drawCatModels(); drawBasaltOffers(catData);
+      drawCatHeader(); drawCatFamilies(); drawCatModels();
       const st = await api("/api/install/state");
       if (st.installing) { showInstall(st); startInstallPoll(); }
     } catch (e) {
       $("cat-count").textContent = "unavailable";
       $("cat-chips").innerHTML = '<span class="muted">Could not load the catalog: ' + escH(e.message) + '</span>';
-      drawBasaltOffers(null);
     }
+    loadBasaltAvailable();
   }
 
-  function drawBasaltOffers(d) {
+  async function loadBasaltAvailable() {
+    try { basaltAvailable = await api("/api/basalt/available"); }
+    catch (e) { basaltAvailable = { error: e.message, packs: [] }; }
+    drawBasaltOffers();
+  }
+
+  function drawBasaltOffers() {
     const body = $("basalt-offers");
     if (!body) return;
-    const packs = (d && d.basalt_packs) || [];
+    const packs = (basaltAvailable && basaltAvailable.packs) || [];
+    const badge = $("basalt-offers-badge");
+    const dir = $("basalt-models-dir");
+    if (basaltAvailable && basaltAvailable.models_dir && dir) dir.textContent = basaltAvailable.models_dir;
     if (!packs.length) {
-      body.innerHTML = '<tr><td colspan="3" class="muted">Qwen3.8-FN-NVFP4-DQ6_K 122.6 GiB, UD-Q6_K_XL 161.2 GiB, Q8_0 179.0 GiB</td></tr>';
+      const why = basaltAvailable && basaltAvailable.error
+        ? "Could not load the Basalt list: " + escH(basaltAvailable.error)
+        : "No Basalt packs are listed.";
+      body.innerHTML = '<tr><td colspan="4" class="muted">' + why + "</td></tr>";
+      if (badge) { badge.dataset.s = "bad"; badge.textContent = "unavailable"; }
       return;
     }
-    body.innerHTML = packs.map((p) =>
-      "<tr><td><b>" + escH(p.name) + "</b></td><td class=\"n\">" + fmtN(p.gib, 1) +
-      " GiB</td><td>" + escH(p.note) + "</td></tr>").join("");
-    if (d && d.basalt_link && $("basalt-hf")) $("basalt-hf").href = d.basalt_link;
-    $("basalt-offers-badge").textContent = packs.length + " known";
+    body.innerHTML = "";
+    for (const p of packs) {
+      const tr = document.createElement("tr");
+      const tdName = document.createElement("td");
+      const nm = document.createElement("b"); nm.textContent = p.name; tdName.appendChild(nm);
+      const localTag = document.createElement("span");
+      localTag.className = "badge"; localTag.dataset.s = p.local ? "ok" : "idle";
+      localTag.textContent = p.local ? "local" : "available";
+      localTag.style.marginLeft = "8px"; tdName.appendChild(localTag);
+      if (p.ready) {
+        const rt = document.createElement("span");
+        rt.className = "badge"; rt.dataset.s = "ok"; rt.textContent = "ready";
+        rt.style.marginLeft = "6px"; tdName.appendChild(rt);
+      }
+      tr.appendChild(tdName);
+      const tdSize = document.createElement("td"); tdSize.className = "n";
+      tdSize.textContent = fmtN(p.size_gb, 2) + " GB"; tr.appendChild(tdSize);
+      const tdDisk = document.createElement("td");
+      tdDisk.textContent = p.ready ? "on disk - " + fmtN(p.size_on_disk_gb, 2) + " GB" : "not downloaded";
+      tr.appendChild(tdDisk);
+      const tdAct = document.createElement("td");
+      const copy = document.createElement("button");
+      copy.className = "btn"; copy.type = "button"; copy.textContent = "Copy";
+      const st = document.createElement("span");
+      st.className = "status"; st.style.marginLeft = "8px";
+      copy.onclick = async () => {
+        const ok = await copyText(p.install_cmd);
+        st.textContent = ok ? "Copied." : p.install_cmd;
+      };
+      const link = document.createElement("a");
+      link.href = p.hf || ("https://huggingface.co/" + p.repo);
+      link.target = "_blank"; link.rel = "noopener"; link.textContent = "HF";
+      link.style.marginLeft = "10px";
+      tdAct.appendChild(copy); tdAct.appendChild(st); tdAct.appendChild(link);
+      tr.appendChild(tdAct);
+      body.appendChild(tr);
+    }
+    if (badge) {
+      const ready = packs.filter((p) => p.ready).length;
+      badge.dataset.s = ready ? "ok" : "idle";
+      badge.textContent = ready + "/" + packs.length + " ready";
+    }
   }
 
   $("cat-rec").onclick = () => {
@@ -5950,6 +6241,7 @@ PANEL = r"""<!doctype html>
       applyBasaltSettings(s);
       applyBackend(true);
     } catch (e) {}
+    loadBackendInfo();
   }
 
   loadAdv(); bindAdv();
@@ -6064,6 +6356,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"models": out, "hidden_count": len(hidden)})
         if path == "/api/backend/status":
             return self._json(backend_status_payload())
+        if path == "/api/basalt/available":
+            return self._json(basalt_available_payload())
         if path == "/api/backend/packs":
             return self._json(basalt_packs_payload())
         if path == "/api/backend/logs":
@@ -6573,8 +6867,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": str(e)}, 500)
         if path == "/api/backend/start":
             payload, code = basalt_start_payload(body)
+            if code == 202:
+                basalt_marker_set(True)
             return self._json(payload, code)
         if path == "/api/backend/stop":
+            basalt_marker_set(False)
             return self._json(basalt_stop())
         if path == "/api/backend/select":
             payload, code = basalt_apply_panel(body, select=True)
@@ -6659,4 +6956,5 @@ if __name__ == "__main__":
     except OSError:
         pass
     print("BoDsAiPaNeL on http://%s:%d/" % (HOST, PORT))
+    threading.Thread(target=basalt_watchdog, name="basalt-watchdog", daemon=True).start()
     srv.serve_forever()

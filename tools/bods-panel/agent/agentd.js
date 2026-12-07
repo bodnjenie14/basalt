@@ -848,7 +848,9 @@ function extractSummary(job) {
 }
 
 function summaryHead(text) {
-  const line = String(text || '').split(/\r?\n/).map((s) => s.trim()).find(Boolean) || '';
+  const lines = String(text || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  let line = lines[0] || '';
+  if (lines.length > 1 && /^summary:?$/i.test(line)) line = lines[1];
   return truncate(line.replace(/^[-*]\s*/, ''), 200);
 }
 
