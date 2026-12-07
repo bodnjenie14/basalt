@@ -2859,6 +2859,9 @@ PANEL = r"""<!doctype html>
         <div class="models" id="bpacks"></div>
         <div class="cardhead" style="margin-top:20px"><span>Context window</span><span id="bctxmax"></span></div>
         <div class="seg" id="bctx"></div>
+        <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;color:var(--muted)">
+          <input type="checkbox" id="b-vision" style="width:16px;height:16px;accent-color:var(--pri)">
+          <span><b style="color:var(--ink)">Vision</b> &ndash; read images (Basalt vision: dynamic)</span></label>
         <div class="est">
           <div class="echip"><span>Pack</span><b id="b-est-size">&ndash;</b></div>
           <div class="echip"><span>Status</span><b id="b-est-status">&ndash;</b></div>
@@ -3520,6 +3523,7 @@ PANEL = r"""<!doctype html>
     set("bcfg-ctx", s.basalt_ctx || 131072);
     set("bcfg-kv", s.basalt_kv || "int8");
     set("bcfg-vision", s.basalt_vision || "off");
+    if ($("b-vision")) $("b-vision").checked = (s.basalt_vision === "dynamic");
     set("bcfg-relaxed", Number(s.basalt_relaxed || 0));
     set("bcfg-resident", s.basalt_resident === false ? "false" : "true");
     set("bcfg-vram", s.basalt_vram_reserve || 700);
@@ -4649,6 +4653,23 @@ PANEL = r"""<!doctype html>
       $("bstatus").textContent = "Config saved - press Start to load it.";
     } catch (e) { $("bcfg-status").textContent = "Save config failed: " + basaltErr(e); }
   };
+  if ($("b-vision")) {
+    $("b-vision").onchange = () => {
+      const v = $("b-vision").checked ? "dynamic" : "off";
+      $("bcfg-vision").value = v;
+      api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ basalt_vision: v }) }).then(() => {
+          $("bstatus").textContent = v === "dynamic"
+            ? "Vision enabled - press Start/Restart to load the image reader."
+            : "Vision disabled - press Start/Restart to apply.";
+        }).catch(() => {});
+    };
+  }
+  if ($("bcfg-vision")) {
+    $("bcfg-vision").addEventListener("change", () => {
+      if ($("b-vision")) $("b-vision").checked = ($("bcfg-vision").value === "dynamic");
+    });
+  }
   $("bcfg-save").onclick = async () => {
     $("bcfg-status").textContent = "Saving...";
     try {

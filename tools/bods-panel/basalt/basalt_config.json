@@ -6,7 +6,7 @@
       "gpu": "0",
       "max-context": 131072,
       "kv": "int8",
-      "vision": "off"
+      "vision": "dynamic"
     }
   ],
   "engine": {
