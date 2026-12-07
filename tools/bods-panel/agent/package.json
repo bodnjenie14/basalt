@@ -1,0 +1,15 @@
+{
+  "name": "local-qwen-agents",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local-only Qwen (Strata) agent bridge + MCP stdio server",
+  "scripts": {
+    "start": "node agentd.js",
+    "selftest": "node mcp-selftest.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  }
+}

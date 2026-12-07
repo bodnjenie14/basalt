@@ -1,0 +1,33 @@
+{
+  "model": "basalt/Qwen4-35B-A3B Uncensored",
+  "maxConcurrent": 1,
+  "defaultWait": false,
+  "enforceEdits": false,
+  "opencodePort": 4097,
+  "daemonPort": 8097,
+  "defaultVariant": "high",
+  "strataUrl": "http://127.0.0.1:8080",
+  "opencodeBin": "C:\\Users\\bodwo\\AppData\\Roaming\\npm\\node_modules\\opencode-ai\\bin\\opencode.exe",
+  "rates": {
+    "claude": {
+      "in_per_mtok": 3,
+      "out_per_mtok": 15
+    },
+    "codex": {
+      "in_per_mtok": 1.25,
+      "out_per_mtok": 10
+    },
+    "antigravity": {
+      "in_per_mtok": 1.25,
+      "out_per_mtok": 10
+    },
+    "default": {
+      "in_per_mtok": 3,
+      "out_per_mtok": 15
+    }
+  },
+  "repoRoots": [
+    "D:\\",
+    "G:\\"
+  ]
+}
