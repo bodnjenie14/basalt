@@ -2598,7 +2598,9 @@ def mcp_policies_payload():
         except OSError:
             text = None
         low = (text or "").lower()
-        present = bool(text) and "hook" in low and ("strata" in low or "agentd" in low)
+        present = bool(text) and (
+            "delegation-reminder" in low or "edit-guard" in low
+            or ("hook" in low and ("strata" in low or "agentd" in low or "local-qwen" in low)))
         out.append({"id": pid, "label": label, "path": path,
                     "exists": text is not None, "managed": present,
                     "bytes": len(text) if text is not None else 0})
