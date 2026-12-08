@@ -64,7 +64,9 @@ The panel's **MCP** tab is the protocol-level view:
 
 Events are kept in memory and appended to `G:\qwen\logs\mcp-events.jsonl`
 (rotated at 5 MB). Every MCP stdio server posts connect/call/heartbeat events;
-the daemon is shared by all clients.
+the daemon is shared by all clients. Antigravity caches one JSON per tool under
+`~/.gemini/antigravity/mcp/local-qwen-agents`; after adding tools run
+`node agent\refresh-antigravity-tools.js` to refresh it.
 
 ## Small CLI
 

@@ -2570,6 +2570,10 @@ def mcp_policies_payload():
     md_files = [
         ("claude-md", "~/.claude/CLAUDE.md", os.path.join(home, ".claude", "CLAUDE.md")),
         ("codex-agents", "~/.codex/AGENTS.md", os.path.join(home, ".codex", "AGENTS.md")),
+        ("antigravity-memory", "~/.gemini/config/memory.txt",
+         os.path.join(home, ".gemini", "config", "memory.txt")),
+        ("antigravity-mcp", "Antigravity MCP instructions",
+         os.path.join(home, ".gemini", "antigravity", "mcp", "local-qwen-agents", "instructions.md")),
     ]
     for pid, label, path in md_files:
         try:
