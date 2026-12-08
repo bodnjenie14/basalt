@@ -8,7 +8,7 @@ A local web control panel + multi-agent MCP bridge built on top of
 | Path | What it is |
 |---|---|
 | `panel/server.py` | BoDsAiPaNeL: stdlib HTTP panel on `127.0.0.1:8099` (Models, Chat, Monitor, Agents, MCP, Get more, Settings, GLM Cloud) |
-| `agent/` | Local MCP bridge: `agentd.js` (persistent OpenCode worker, queue, per-repo locks, token accounting, on-demand model lifecycle), `server.js` (MCP stdio, 12 tools), hooks, self-tests |
+| `agent/` | Local MCP bridge: `agentd.js` (persistent OpenCode worker, queue, per-repo locks, token accounting, on-demand model lifecycle), `server.js` (MCP stdio, 12 tools), `mcpctl.py` (small boot/status CLI), hooks, self-tests |
 | `basalt/` | Example Basalt config and start/stop scripts |
 | `assets/` | Panel icon (SVG/ICO) |
 
@@ -37,10 +37,12 @@ Start/stop the model from the panel's **Models** page (`Start model`,
 desktop shortcut (`BoDsAiPaNeL.lnk`) is the single entry point: it starts the
 hidden helper if needed and opens the panel.
 
-The agent bridge starts at login with the panel (`panel/start-helper.bat` calls
-`agent/start-agentd.bat`), and can also be started from the **MCP** or **Agents**
-page. It listens on `127.0.0.1:8097` and launches a persistent `opencode serve`
-worker; register it in Claude Code / Codex / Antigravity from the Agents page.
+The agent bridge starts at login with the panel: `panel/start-helper.bat` runs
+`agent/mcpctl.py boot`, which waits for the panel and starts `agentd.js` if it
+is not already up (log: `G:\qwen\logs\mcp-boot.log`). It can also be started
+from the **MCP** or **Agents** page. It listens on `127.0.0.1:8097` and launches
+a persistent `opencode serve` worker; register it in Claude Code / Codex /
+Antigravity from the Agents page.
 
 ## On-demand model lifecycle
 
@@ -63,6 +65,21 @@ The panel's **MCP** tab is the protocol-level view:
 Events are kept in memory and appended to `G:\qwen\logs\mcp-events.jsonl`
 (rotated at 5 MB). Every MCP stdio server posts connect/call/heartbeat events;
 the daemon is shared by all clients.
+
+## Small CLI
+
+`agent/mcpctl.py` is the terminal-side helper (stdlib only, safe under pythonw):
+
+```bat
+python G:\qwen\mcp\mcpctl.py boot          :: login: panel + daemon, no model
+python G:\qwen\mcp\mcpctl.py status        :: panel, engine, model, lifecycle, queue
+python G:\qwen\mcp\mcpctl.py events 20     :: connections + recent tool calls
+python G:\qwen\mcp\mcpctl.py logs 80       :: daemon + OpenCode tail
+python G:\qwen\mcp\mcpctl.py open          :: launch BoDsAiPaNeL.lnk
+```
+
+The MCP protocol adapter itself stays a stdio server launched by each client
+(Claude/Codex/Antigravity); `mcpctl.py` boots and observes the always-on stack.
 
 ## MCP tools
 
