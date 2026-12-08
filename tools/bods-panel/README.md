@@ -7,8 +7,8 @@ A local web control panel + multi-agent MCP bridge built on top of
 
 | Path | What it is |
 |---|---|
-| `panel/server.py` | BoDsAiPaNeL: stdlib HTTP panel on `127.0.0.1:8099` (Models, Chat, Monitor, Agents, Get more, Settings, GLM Cloud) |
-| `agent/` | Local MCP bridge: `agentd.js` (persistent OpenCode worker, queue, per-repo locks, token accounting), `server.js` (MCP stdio, 7 tools), hooks, self-test |
+| `panel/server.py` | BoDsAiPaNeL: stdlib HTTP panel on `127.0.0.1:8099` (Models, Chat, Monitor, Agents, MCP, Get more, Settings, GLM Cloud) |
+| `agent/` | Local MCP bridge: `agentd.js` (persistent OpenCode worker, queue, per-repo locks, token accounting, on-demand model lifecycle), `server.js` (MCP stdio, 12 tools), hooks, self-tests |
 | `basalt/` | Example Basalt config and start/stop scripts |
 | `assets/` | Panel icon (SVG/ICO) |
 
@@ -33,17 +33,45 @@ start "" /b "C:\Users\%USERNAME%\AppData\Local\Strata\terminal\current\python\py
 ```
 
 Start/stop the model from the panel's **Models** page (`Start model`,
-`Stop model`, `Restart with pack`), or use `basalt/start-basalt.bat`.
+`Stop model`, `Restart with pack`), or use `basalt/start-basalt.bat`. The
+desktop shortcut (`BoDsAiPaNeL.lnk`) is the single entry point: it starts the
+hidden helper if needed and opens the panel.
 
-The agent bridge starts on demand from the Agents page, or with
-`agent/start-agentd.bat`. It listens on `127.0.0.1:8097` and launches a
-persistent `opencode serve` worker; register it in Claude Code / Codex /
-Antigravity from the Agents page.
+The agent bridge starts at login with the panel (`panel/start-helper.bat` calls
+`agent/start-agentd.bat`), and can also be started from the **MCP** or **Agents**
+page. It listens on `127.0.0.1:8097` and launches a persistent `opencode serve`
+worker; register it in Claude Code / Codex / Antigravity from the Agents page.
+
+## On-demand model lifecycle
+
+With `autoModelLifecycle` on (Agents -> Config, default on), the daemon starts
+the configured engine (Basalt or Strata) when the first delegated job arrives,
+waits until it is ready, and stops it once the job queue has been empty for
+`modelIdleStopMs` (default 30 s). The panel's Models page shows the engine
+state, and the MCP tab shows the lease and the countdown. This keeps VRAM/RAM
+free between coding sessions.
+
+## MCP tab
+
+The panel's **MCP** tab is the protocol-level view:
+
+- active/idle stdio clients (caller, pid, calls, errors, last tool)
+- recent tool calls with duration, status, truncated args/result
+- daemon/OpenCode/model lifecycle and queue
+- live daemon + OpenCode output
+
+Events are kept in memory and appended to `G:\qwen\logs\mcp-events.jsonl`
+(rotated at 5 MB). Every MCP stdio server posts connect/call/heartbeat events;
+the daemon is shared by all clients.
 
 ## MCP tools
 
-`delegate_research`, `delegate_coding`, `delegate_debugging`, `delegate_review`,
-`delegate_parallel`, `agent_status`, `agent_cancel`.
+Delegation: `delegate_research`, `delegate_coding`, `delegate_debugging`,
+`delegate_review`, `delegate_parallel`, `agent_status`, `agent_cancel`.
+
+Model lifecycle: `model_status`, `start_model`, `stop_model`, `restart_model`
+(Basalt or Strata, `backend=auto|basalt|strata`), `open_basalt` (launches the
+BoDsAiPaNeL shortcut).
 
 Local inference only (Basalt, or Strata in fallback); there is no paid fallback.
 Token usage is attributed to the calling platform and the panel shows the

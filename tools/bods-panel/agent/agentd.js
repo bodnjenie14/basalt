@@ -31,6 +31,10 @@ const DEFAULTS = {
   daemonPort: 8097,
   defaultVariant: 'high',
   strataUrl: 'http://127.0.0.1:8080',
+  autoModelLifecycle: true,
+  modelIdleStopMs: 30000,
+  modelStartTimeoutMs: 300000,
+  panelUrl: 'http://127.0.0.1:8099',
   opencodeBin: 'C:\\Users\\bodwo\\AppData\\Roaming\\npm\\node_modules\\opencode-ai\\bin\\opencode.exe',
   rates: {
     claude: { in_per_mtok: 3, out_per_mtok: 15 },
@@ -205,17 +209,24 @@ async function strataHealth(force = false) {
   if (!force && strataCache.value && Date.now() - strataCache.at < 1500) return strataCache.value;
   try {
     const data = await fetchJson(String(config.strataUrl).replace(/\/$/, '') + '/health', {}, 2500);
+    const up = !!(data && data.status === 'ok');
+    const loading = !!(data && data.loading);
+    // Strata serves only when ready and may omit `loaded`; Basalt reports it.
+    const loaded = data && data.loaded !== undefined ? !!data.loaded : up;
     const value = {
-      up: data && data.status === 'ok',
+      up,
       model: data && data.model,
       context: data && data.max_context,
-      loaded: !!(data && data.loaded)
+      loaded,
+      loading,
+      ready: !!(up && loaded && !loading),
+      service: data && data.service
     };
     strataCache.at = Date.now();
     strataCache.value = value;
     return value;
   } catch (e) {
-    const value = { up: false, model: null, context: null, loaded: false, error: e.message };
+    const value = { up: false, model: null, context: null, loaded: false, loading: false, ready: false, error: e.message };
     strataCache.at = Date.now();
     strataCache.value = value;
     return value;
@@ -246,6 +257,186 @@ async function strataMetrics() {
   } catch {
     return null;
   }
+}
+
+function panelBase() {
+  return String(config.panelUrl || DEFAULTS.panelUrl).replace(/\/$/, '');
+}
+
+async function panelJson(pathname, opts = {}, timeout = 8000) {
+  return await fetchJson(panelBase() + pathname, opts, timeout);
+}
+
+async function panelStatus(timeout = 5000) {
+  return await panelJson('/api/backend/status', {}, timeout);
+}
+
+function activeBackend() {
+  return modelParts().providerID === 'strata' ? 'strata' : 'basalt';
+}
+
+function engineOf(st) {
+  const svc = st && st.health && String(st.health.service || '');
+  if (svc === 'basalt' || svc === 'strata') return svc;
+  return st && st.backend === 'strata' ? 'strata' : 'basalt';
+}
+
+async function panelStrataModel(modelID) {
+  const data = await panelJson('/api/models', {}, 8000);
+  const list = Array.isArray(data && data.models) ? data.models : [];
+  return list.find((m) => m && (m.api === modelID || m.key === modelID))
+      || list.find((m) => m && m.ready)
+      || null;
+}
+
+async function startPanelModel(target) {
+  if (target === 'strata') {
+    // Resolve and validate the Strata model before touching the panel backend.
+    const { modelID } = modelParts();
+    const m = await panelStrataModel(modelID);
+    if (!m || !m.ready) {
+      throw new Error(`no installed Strata model for ${modelID} - install one from the panel's Get more`);
+    }
+    await panelJson('/api/settings', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ backend: 'strata' })
+    }, 10000).catch(() => {});
+    const s = await panelJson('/api/settings', {}, 5000).catch(() => null);
+    const want = Number(s && s.default_context) || 262144;
+    const ctx = Array.isArray(m.contexts) && m.contexts.length
+      ? m.contexts.reduce((a, b) => Math.abs(b - want) < Math.abs(a - want) ? b : a)
+      : (m.max_context || want);
+    await panelJson('/api/start', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: m.key, context: ctx })
+    }, 60000);
+    return { model: m.key, context: ctx };
+  }
+  await panelJson('/api/settings', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ backend: 'basalt' })
+  }, 10000).catch(() => {});
+  await panelJson('/api/backend/start', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}'
+  }, 60000);
+  return {};
+}
+
+async function stopPanelModel(target) {
+  if (target === 'strata') {
+    await panelJson('/api/stop', { method: 'POST' }, 180000);
+  } else {
+    await panelJson('/api/backend/stop', { method: 'POST' }, 120000);
+  }
+}
+
+// ---- on-demand model lifecycle -------------------------------------------
+// A job starts the configured engine (Basalt or Strata) through the panel when
+// needed. Only a start this daemon performed becomes a lease; when the queue
+// drains the lease is released and the panel stops the engine.
+let modelLease = false;
+let modelLeaseBackend = 'basalt';
+let idleStopTimer = null;
+let modelStopAt = 0;
+
+function cancelModelStop() {
+  if (idleStopTimer) { clearTimeout(idleStopTimer); idleStopTimer = null; }
+  modelStopAt = 0;
+}
+
+function queueEmpty() {
+  return running.size === 0 && !queue.some((j) => j.status === 'queued');
+}
+
+function scheduleModelStop() {
+  if (!config.autoModelLifecycle || !modelLease || !queueEmpty()) return;
+  cancelModelStop();
+  const delay = Math.max(0, Number(config.modelIdleStopMs) || 0);
+  modelStopAt = Date.now() + delay;
+  log(`model idle: stopping ${modelLeaseBackend} in ${Math.round(delay / 1000)}s unless another job arrives`);
+  idleStopTimer = setTimeout(async () => {
+    idleStopTimer = null;
+    modelStopAt = 0;
+    if (!modelLease || !queueEmpty()) return;
+    const backend = modelLeaseBackend;
+    try {
+      await stopPanelModel(backend);
+      modelLease = false;
+      log(`on-demand ${backend} stopped; GPU/RAM freed`);
+    } catch (e) {
+      log(`on-demand ${backend} stop failed: ${e.message}`);
+      modelStopAt = Date.now() + 60000;
+      idleStopTimer = setTimeout(() => { idleStopTimer = null; scheduleModelStop(); }, 60000);
+      if (idleStopTimer.unref) idleStopTimer.unref();
+    }
+  }, delay);
+  if (idleStopTimer.unref) idleStopTimer.unref();
+}
+
+async function ensureModelForJob(job) {
+  let pre = await strataPreflight();
+  if (pre.ok) { cancelModelStop(); return pre; }
+  if (!config.autoModelLifecycle) return pre;
+
+  let st = null;
+  try { st = await panelStatus(); } catch {
+    return { ok: false, error: `local model offline - BoDsAiPaNeL is not answering on ${panelBase()}` };
+  }
+
+  const target = activeBackend();
+  const expected = modelParts().modelID;
+  const sameModel = !!(st.up && st.health && st.health.model === expected);
+  const loading = !!(st.up && st.health && (st.health.loading || st.health.loaded === false));
+
+  if (st.up && sameModel && loading) {
+    addRing(job, `[model] waiting for ${target} to finish loading`);
+  } else {
+    if (st.up) {
+      const current = engineOf(st);
+      addRing(job, `[model] stopping ${current} to switch to ${target}`);
+      log(`on-demand switch ${current} -> ${target} for ${job.id}`);
+      try {
+        await stopPanelModel(current);
+      } catch (e) {
+        return { ok: false, error: `model switch failed: ${e.message}` };
+      }
+      const downBy = Date.now() + 30000;
+      while (Date.now() < downBy) {
+        await sleep(1000);
+        try { const s = await panelStatus(3000); if (!s.up) break; } catch { break; }
+      }
+    }
+    addRing(job, `[model] starting ${target} on demand`);
+    log(`on-demand start ${target} for ${job.id}`);
+    try {
+      await startPanelModel(target);
+      modelLease = true;
+      modelLeaseBackend = target;
+      cancelModelStop();
+    } catch (e) {
+      if (e.status !== 409) return { ok: false, error: `model start failed: ${e.message}` };
+    }
+  }
+
+  const startedAt = Date.now();
+  const limit = Math.max(30000, Number(config.modelStartTimeoutMs) || 300000);
+  while (Date.now() - startedAt < limit) {
+    await sleep(2500);
+    const health = await strataHealth(true);
+    if (health.ready) {
+      addRing(job, `[model] ready: ${health.model || '?'}${health.context ? ' ctx=' + health.context : ''}`);
+      return await strataPreflight();
+    }
+    try {
+      const s = await panelStatus(4000);
+      if (!s.up && Date.now() - startedAt > 20000) {
+        return { ok: false, error: `${target} stopped while loading - see the panel and the engine log` };
+      }
+    } catch {
+      return { ok: false, error: 'BoDsAiPaNeL stopped answering while starting the model' };
+    }
+  }
+  return { ok: false, error: `local model did not become ready in ${Math.round(limit / 60000)} min - see the panel and the engine log` };
 }
 
 const oc = {
@@ -1141,6 +1332,7 @@ function createJob(input) {
       if (qi >= 0) queue.splice(qi, 1);
     }
   }
+  cancelModelStop();
   queue.push(job);
   persistJobs();
   log(`queued ${id} role=${role} platform=${platform} variant=${variant} repo=${repo}`);
@@ -1148,7 +1340,7 @@ function createJob(input) {
 }
 
 async function startJob(job) {
-  const pre = await strataPreflight();
+  const pre = await ensureModelForJob(job);
   if (!pre.ok) return finalizeJob(job, { status: 'error', error: pre.error });
   const ocReady = await ensureOpenCodeReady(60000);
   if (!ocReady) return finalizeJob(job, { status: 'error', error: 'opencode server unavailable' });
@@ -1317,6 +1509,7 @@ async function finalizeJob(job, outcome) {
   if (job._resolveDone) { try { job._resolveDone(job); } catch {} }
   if (job._finishResolve && !job._finishResolved) { job._finishResolved = true; try { job._finishResolve('finalized'); } catch {} }
   schedule();
+  scheduleModelStop();
 }
 
 function findJob(id) { return jobsById.get(String(id)) || jobs.find((j) => j.id === id); }
@@ -1333,6 +1526,7 @@ async function cancelJob(job) {
     updateStats(job);
     persistJobs();
     if (job._resolveDone) { try { job._resolveDone(job); } catch {} }
+    scheduleModelStop();
     return job;
   }
   if (job.status === 'running') {
@@ -1348,6 +1542,7 @@ async function cancelAll() {
   for (const job of [...queue]) { ids.push(job.id); await cancelJob(job); }
   for (const job of [...running.values()]) { ids.push(job.id); await cancelJob(job); }
   schedule();
+  scheduleModelStop();
   return ids;
 }
 
@@ -1486,9 +1681,15 @@ function healthPayload() {
   return Promise.all([strataHealth(false), ocHealth(false)]).then(([s, o]) => ({
     ok: true,
     daemon: { up: true, port: Number(config.daemonPort), pid: process.pid, uptime_s: Math.round(process.uptime()) },
-    strata: { up: !!s.up, model: s.model || null, context: s.context || null, loaded: !!s.loaded },
+    strata: { up: !!s.up, model: s.model || null, context: s.context || null, loaded: !!s.loaded, loading: !!s.loading, ready: !!s.ready },
     opencode: { up: !!o.healthy, port: Number(config.opencodePort), pid: o.pid || null, version: o.version || null, adopted: !!oc.adopted },
     queue: { queued: queue.filter((j) => j.status === 'queued').length, running: running.size, max: Number(config.maxConcurrent) || 1 },
+    lifecycle: {
+      auto: !!config.autoModelLifecycle,
+      backend: modelLease ? modelLeaseBackend : activeBackend(),
+      leased: !!modelLease,
+      idle_stop_in_s: idleStopTimer && modelStopAt ? Math.max(0, Math.round((modelStopAt - Date.now()) / 1000)) : null
+    },
     config: publicConfig()
   }));
 }
@@ -1501,20 +1702,24 @@ function jobsList(limit) {
 async function handleJobsPost(req, res) {
   const body = await readBody(req);
   const job = createJob({ ...body, caller: body.caller || body.platform || req.headers['x-local-agents-caller'] });
-  const pre = await strataPreflight();
-  if (!pre.ok) {
-    const idx = queue.indexOf(job);
-    if (idx >= 0) queue.splice(idx, 1);
-    job.status = 'error';
-    job.finished = true;
-    job.finished_at = jwtDate();
-    job.error = pre.error;
-    job.summary = `ERROR: ${pre.error}`;
-    job.summary_head = job.summary;
-    updateStats(job);
-    persistJobs();
-    if (job._resolveDone) { try { job._resolveDone(job); } catch {} }
-    return sendJson(res, 503, { ok: false, error: pre.error, job_id: job.id, job: publicJob(job) });
+  // With on-demand lifecycle the job queues first; startJob() starts the model
+  // and waits for ready. Otherwise fail fast when the model is offline.
+  if (!config.autoModelLifecycle) {
+    const pre = await strataPreflight();
+    if (!pre.ok) {
+      const idx = queue.indexOf(job);
+      if (idx >= 0) queue.splice(idx, 1);
+      job.status = 'error';
+      job.finished = true;
+      job.finished_at = jwtDate();
+      job.error = pre.error;
+      job.summary = `ERROR: ${pre.error}`;
+      job.summary_head = job.summary;
+      updateStats(job);
+      persistJobs();
+      if (job._resolveDone) { try { job._resolveDone(job); } catch {} }
+      return sendJson(res, 503, { ok: false, error: pre.error, job_id: job.id, job: publicJob(job) });
+    }
   }
   schedule();
   if (body.wait === true) {
@@ -1541,6 +1746,11 @@ async function route(req, res) {
   if (req.method === 'POST' && p === '/jobs/cancel_all') {
     const ids = await cancelAll();
     return sendJson(res, 200, { ok: true, cancelled: ids });
+  }
+  if (req.method === 'POST' && p === '/model/lease/clear') {
+    cancelModelStop();
+    modelLease = false;
+    return sendJson(res, 200, { ok: true, leased: false });
   }
   const jobMatch = p.match(/^\/jobs\/([^/]+)(\/peek|\/cancel)?$/);
   if (jobMatch) {
@@ -1582,6 +1792,26 @@ async function route(req, res) {
     }
     if (body.defaultWait != null) config.defaultWait = !!body.defaultWait;
     if (body.enforceEdits != null) config.enforceEdits = !!body.enforceEdits;
+    if (body.autoModelLifecycle != null) {
+      config.autoModelLifecycle = !!body.autoModelLifecycle;
+      if (!config.autoModelLifecycle) cancelModelStop();
+      else scheduleModelStop();
+    }
+    if (body.modelIdleStopMs != null) {
+      const ms = Number(body.modelIdleStopMs);
+      if (!Number.isFinite(ms) || ms < 0 || ms > 3600000) {
+        return sendJson(res, 400, { ok: false, error: 'modelIdleStopMs must be 0..3600000' });
+      }
+      config.modelIdleStopMs = Math.floor(ms);
+      if (config.autoModelLifecycle) scheduleModelStop();
+    }
+    if (body.modelStartTimeoutMs != null) {
+      const ms = Number(body.modelStartTimeoutMs);
+      if (!Number.isFinite(ms) || ms < 30000 || ms > 1800000) {
+        return sendJson(res, 400, { ok: false, error: 'modelStartTimeoutMs must be 30000..1800000' });
+      }
+      config.modelStartTimeoutMs = Math.floor(ms);
+    }
     if (body.defaultVariant != null) {
       const v = variantOf(body.defaultVariant);
       if (!v) return sendJson(res, 400, { ok: false, error: `defaultVariant must be one of ${VARIANT_VALUES.join('|')}` });

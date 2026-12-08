@@ -1126,8 +1126,9 @@ def basalt_stop():
         task_rc = p.returncode
     except Exception:  # noqa: BLE001
         pass
-    ps = ('Get-CimInstance Win32_Process | Where-Object { '
-          "$_.CommandLine -like '*serve.server*' -and $_.Name -match '^python' } | "
+    # Filter at the WMI level: scanning every process is very slow on Windows.
+    ps = ('Get-CimInstance Win32_Process -Filter "Name LIKE \'python%\'" | Where-Object { '
+          "$_.CommandLine -like '*serve.server*' } | "
           'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; '
           '$_.ProcessId }')
     killed = []
@@ -2480,6 +2481,89 @@ def mcp_logs_payload(n=200):
     return {"logs": "\n\n".join(parts), "files": files}
 
 
+# ---- MCP observability -----------------------------------------------------
+# The stdio MCP server posts one event per connection/tool call.  Events are
+# kept in a small in-memory ring for the panel and appended to JSONL on disk.
+MCP_EVENT_LOG = os.path.join(LOGS_DIR, "mcp-events.jsonl")
+MCP_EVENTS = []
+MCP_EVENTS_MAX = 600
+MCP_CONNS = {}
+MCP_EVENTS_LOCK = threading.Lock()
+
+
+def _mcp_str(value, maxlen):
+    return str(value if value is not None else "")[:maxlen]
+
+
+def mcp_event_add(body):
+    now = time.time()
+    ev = {
+        "ts": now,
+        "type": _mcp_str(body.get("type") or "event", 24).lower(),
+        "caller": _mcp_str(body.get("caller") or "unknown", 40),
+        "pid": body.get("pid") if isinstance(body.get("pid"), int) else None,
+        "tool": _mcp_str(body.get("tool"), 80) or None,
+        "ok": bool(body.get("ok", True)),
+        "ms": max(0, min(3600000, int(body.get("ms") or 0))),
+        "args": _mcp_str(body.get("args"), 700),
+        "result": _mcp_str(body.get("result"), 1400),
+        "error": _mcp_str(body.get("error"), 700) or None,
+    }
+    key = "%s|%s" % (ev["caller"], ev["pid"] if ev["pid"] is not None else "?")
+    with MCP_EVENTS_LOCK:
+        MCP_EVENTS.append(ev)
+        if len(MCP_EVENTS) > MCP_EVENTS_MAX:
+            del MCP_EVENTS[:len(MCP_EVENTS) - MCP_EVENTS_MAX]
+        conn = MCP_CONNS.get(key)
+        if conn is None:
+            conn = {"key": key, "caller": ev["caller"], "pid": ev["pid"],
+                    "started": now, "last_seen": now, "calls": 0, "errors": 0,
+                    "last_tool": None, "last_ms": 0, "connected": True}
+            MCP_CONNS[key] = conn
+        conn["last_seen"] = now
+        if ev["type"] == "connect":
+            conn["connected"] = True
+            conn["started"] = now
+        elif ev["type"] == "disconnect":
+            conn["connected"] = False
+        elif ev["type"] == "call":
+            conn["calls"] += 1
+            if not ev["ok"]:
+                conn["errors"] += 1
+            conn["last_tool"] = ev["tool"]
+            conn["last_ms"] = ev["ms"]
+        if len(MCP_CONNS) > 40:
+            for k in [k for k, c in MCP_CONNS.items() if now - c["last_seen"] > 86400]:
+                MCP_CONNS.pop(k, None)
+    try:
+        if os.path.isfile(MCP_EVENT_LOG) and os.path.getsize(MCP_EVENT_LOG) > 5 * 1024 * 1024:
+            os.replace(MCP_EVENT_LOG, MCP_EVENT_LOG + ".1")
+    except OSError:
+        pass
+    try:
+        with open(MCP_EVENT_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return ev
+
+
+def mcp_events_payload(limit=100):
+    now = time.time()
+    limit = max(1, min(500, int(limit or 100)))
+    with MCP_EVENTS_LOCK:
+        events = list(reversed(MCP_EVENTS[-limit:]))
+        conns = []
+        for c in MCP_CONNS.values():
+            item = dict(c)
+            item["idle_s"] = round(now - c["last_seen"], 1)
+            item["active"] = bool(c.get("connected")) and (now - c["last_seen"] < 90)
+            conns.append(item)
+    conns.sort(key=lambda c: (not c["active"], -c["last_seen"]))
+    return {"ok": True, "events": events, "connections": conns,
+            "event_log": MCP_EVENT_LOG, "event_count": len(MCP_EVENTS)}
+
+
 def mcp_policies_payload():
     home = os.path.expanduser("~")
     out = []
@@ -2770,6 +2854,10 @@ PANEL = r"""<!doctype html>
     <button class="tab rail-btn" role="tab" data-tab="agents" aria-selected="false">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 4v4"/><circle cx="9" cy="13" r="1"/><circle cx="15" cy="13" r="1"/><path d="M9 16h6"/><path d="m19 3 .6 1.6L21 5l-1.4.6L19 7l-.6-1.4L17 5l1.4-.4Z"/></svg>
       <span>Agents</span>
+    </button>
+    <button class="tab rail-btn" role="tab" data-tab="mcp" aria-selected="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v4"/><path d="M16 3v4"/><rect x="5" y="7" width="14" height="8" rx="3"/><path d="M12 15v6"/><path d="m8 21 4-4 4 4"/></svg>
+      <span>MCP</span>
     </button>
     <button class="tab rail-btn" role="tab" data-tab="monitor" aria-selected="false">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
@@ -3198,12 +3286,14 @@ PANEL = r"""<!doctype html>
             <label class="fld">maxConcurrent<select id="ag-cfg-max"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></label>
             <label class="fld">defaultWait<select id="ag-cfg-wait"><option value="true">on</option><option value="false">off</option></select></label>
             <label class="fld">enforceEdits<select id="ag-cfg-enforce"><option value="true">on</option><option value="false">off</option></select></label>
+            <label class="fld">model lifecycle<select id="ag-cfg-lifecycle"><option value="true">on demand</option><option value="false">keep loaded</option></select></label>
+            <label class="fld">free after<select id="ag-cfg-idle"><option value="0">immediately</option><option value="15000">15 s</option><option value="30000">30 s</option><option value="60000">1 min</option><option value="300000">5 min</option></select></label>
           </div>
           <div class="actions">
             <button class="btn primary" id="ag-cfg-save" type="button">Save config</button>
             <span class="status" id="ag-cfg-status"></span>
           </div>
-          <p class="estnote">Queueing holds jobs while Strata's parallel slots are busy. maxConcurrent caps how many daemon jobs run at once; Strata serves the slots itself.</p>
+          <p class="estnote">On demand starts the configured engine (Basalt or Strata) when the first job arrives and stops it after the queue drains, freeing VRAM/RAM. Keep loaded leaves the model up. maxConcurrent caps how many daemon jobs run at once.</p>
         </div>
       </div>
 
@@ -3235,6 +3325,49 @@ PANEL = r"""<!doctype html>
         <div class="card">
           <div class="cardhead"><span>Logs</span><span class="muted" style="text-transform:none;font-weight:400">last 60</span></div>
           <pre id="ag-logs">(no agent logs yet)</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-mcp" hidden>
+    <div class="card" style="margin-bottom:16px">
+      <div class="cardhead"><span>MCP bridge</span><span class="badge" id="mcp-badge" data-s="idle">checking</span></div>
+      <div class="kv" id="mcp-kv" style="margin-top:8px"></div>
+      <div class="actions">
+        <button class="btn primary" id="mcp-start" type="button">Start daemon</button>
+        <button class="btn warn" id="mcp-stop" type="button">Stop daemon</button>
+        <button class="btn" id="mcp-refresh" type="button">Refresh</button>
+        <span class="status" id="mcp-status"></span>
+      </div>
+      <p class="estnote">Every MCP client (Claude, Codex, Antigravity) gets its own stdio server tagged with its platform; the shared daemon and OpenCode stay up. The daemon is started at login by the panel helper.</p>
+    </div>
+    <div class="grid">
+      <div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Connections</span><span class="muted" id="mcp-conn-note" style="text-transform:none;font-weight:400"></span></div>
+          <div class="tablewrap"><table class="tbl">
+            <thead><tr><th>Client</th><th>PID</th><th>State</th><th class="n">Calls</th><th class="n">Errors</th><th>Last tool</th><th class="n">Idle</th></tr></thead>
+            <tbody id="mcp-conns"><tr><td colspan="7" class="muted">No MCP clients seen yet</td></tr></tbody>
+          </table></div>
+        </div>
+        <div class="card">
+          <div class="cardhead"><span>Recent tool calls</span><span class="muted" id="mcp-events-note" style="text-transform:none;font-weight:400"></span></div>
+          <div class="tablewrap"><table class="tbl">
+            <thead><tr><th>Time</th><th>Client</th><th>Tool</th><th class="n">ms</th><th>Status</th><th>Detail</th></tr></thead>
+            <tbody id="mcp-events"><tr><td colspan="6" class="muted">No MCP calls yet</td></tr></tbody>
+          </table></div>
+          <p class="estnote">Args and results are truncated here; the full JSONL is <code id="mcp-event-log">G:\qwen\logs\mcp-events.jsonl</code>.</p>
+        </div>
+      </div>
+      <div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Lifecycle</span></div>
+          <div class="kv" id="mcp-lifecycle"></div>
+        </div>
+        <div class="card">
+          <div class="cardhead"><span>Output</span><span class="muted" style="text-transform:none;font-weight:400">daemon + OpenCode tail</span></div>
+          <pre id="mcp-output">(no output yet)</pre>
         </div>
       </div>
     </div>
@@ -3425,21 +3558,100 @@ PANEL = r"""<!doctype html>
   let backend = "basalt", basaltPacks = [], bpackSel = null, bctx = 131072, bStatus = null,
       bLoaded = false, bBackendTimer = null, monBBusy = false, sparkB = [];
   let strataModels = null, basaltAutostart = true, basaltAvailable = null, setDefaultsModel = "";
+  let mcpTimer = null, mcpLogTimer = null;
   let agentsTimer = null, agentsLogTimer = null, agOn = true, agHealth = null,
       agErr = "", agJobs = [], agSel = null, agPeek = null, agCfg = null,
       agClientsData = null, agBusy = false, agDeepLoaded = false, agRefreshing = false,
       agStats = null, agStatsErr = "";
   const kb = (v) => (v >= 1048576 ? "1M" : Math.round(v / 1024) + "K");
 
+  function mcpWhen(ts) {
+    try { return new Date(Number(ts) * 1000).toLocaleTimeString(); } catch (e) { return "--"; }
+  }
+
+  async function refreshMcpLog() {
+    try {
+      const d = await api("/api/mcp/output?tail=140");
+      $("mcp-output").textContent = d.logs || "(no output yet)";
+    } catch (e) {
+      $("mcp-output").textContent = "Log unavailable: " + e.message;
+    }
+  }
+
+  async function refreshMcp() {
+    const badge = $("mcp-badge"), status = $("mcp-status");
+    try {
+      const [ev, h] = await Promise.all([
+        api("/api/mcp/events?limit=100"),
+        api("/api/mcp/health").catch((e) => ({ ok: false, error: e.message }))
+      ]);
+      const conns = ev.connections || [];
+      const calls = (ev.events || []).filter((e) => e.type === "call");
+      const active = conns.filter((c) => c.active).length;
+      $("mcp-event-log").textContent = ev.event_log || "G:\\qwen\\logs\\mcp-events.jsonl";
+      $("mcp-conn-note").textContent = conns.length
+        ? active + " active / " + conns.length + " seen" : "none yet";
+      $("mcp-conns").innerHTML = conns.length ? conns.map((c) => {
+        const live = !!c.active;
+        return "<tr><td>" + escH(c.caller) + "</td><td>" + (c.pid == null ? "--" : c.pid) + "</td>" +
+          '<td><span class="badge" data-s="' + (live ? "ok" : "idle") + '">' + (live ? "active" : "idle") + "</span></td>" +
+          '<td class="n">' + (c.calls || 0) + '</td><td class="n">' + (c.errors || 0) + "</td>" +
+          "<td>" + escH(c.last_tool || "--") + '</td><td class="n">' + Math.round(c.idle_s || 0) + "s</td></tr>";
+      }).join("") : '<tr><td colspan="7" class="muted">No MCP clients seen yet. Register one on Agents, then start Claude/Codex.</td></tr>';
+      $("mcp-events-note").textContent = calls.length ? calls.length + " shown" : "none yet";
+      $("mcp-events").innerHTML = calls.length ? calls.slice(0, 60).map((e) => {
+        const ok = !!e.ok;
+        const detail = e.error || e.result || e.args || "";
+        return "<tr><td>" + mcpWhen(e.ts) + "</td><td>" + escH(e.caller) + "</td>" +
+          "<td>" + escH(e.tool || e.type) + '</td><td class="n">' + (e.ms || 0) + "</td>" +
+          '<td><span class="badge" data-s="' + (ok ? "ok" : "bad") + '">' + (ok ? "ok" : "error") + "</span></td>" +
+          '<td title="' + escH(detail) + '">' + escH(detail.slice(0, 180)) + "</td></tr>";
+      }).join("") : '<tr><td colspan="6" class="muted">No MCP calls yet.</td></tr>';
+
+      if (h && h.ok) {
+        badge.dataset.s = "ok"; badge.textContent = "up";
+        const d = h.daemon || {}, q = h.queue || {}, oc = h.opencode || {}, s = h.strata || {}, lc = h.lifecycle || {};
+        kvRows($("mcp-kv"), [
+          ["Daemon", "http://127.0.0.1:" + (d.port || 8097) + " - pid " + (d.pid || "?") + " - " + Math.round((d.uptime_s || 0) / 60) + "m up"],
+          ["Model", (s.model || "none") + " - " + (s.ready ? "ready" : s.up ? "loading" : "down")],
+          ["Daemon model", h.config ? h.config.model : "--"],
+          ["OpenCode", oc.up ? "up :" + (oc.port || 4097) : "down"],
+          ["Queue", (q.running || 0) + " running / " + (q.queued || 0) + " queued"]
+        ]);
+        kvRows($("mcp-lifecycle"), [
+          ["On demand", lc.auto ? "on" : "off"],
+          ["Lease", lc.leased ? lc.backend + " - stops in " + (lc.idle_stop_in_s == null ? "?" : lc.idle_stop_in_s) + "s" : "none"],
+          ["Engine", s.ready ? "ready" : s.up ? "loading" : "down"],
+          ["Model", s.model || "none"],
+          ["Connections", active + " active"]
+        ]);
+      } else {
+        badge.dataset.s = "bad"; badge.textContent = "down";
+        kvRows($("mcp-kv"), [["Daemon", (h && h.error) || "offline"]]);
+        kvRows($("mcp-lifecycle"), [["Lifecycle", "daemon offline"]]);
+      }
+      status.textContent = "";
+    } catch (e) {
+      badge.dataset.s = "bad"; badge.textContent = "error";
+      status.textContent = "Refresh failed: " + e.message;
+    }
+  }
+
+  async function loadMcpPage() {
+    await refreshMcp();
+    await refreshMcpLog();
+  }
+
   function setTab(name) {
     currentTab = name;
-    const titles = { models: "Models", colab: "GLM Cloud", chat: "Chat", agents: "Agents", monitor: "Monitor", settings: "Settings", getmore: "Get more" };
+    const titles = { models: "Models", colab: "GLM Cloud", chat: "Chat", agents: "Agents", mcp: "MCP", monitor: "Monitor", settings: "Settings", getmore: "Get more" };
     document.title = "BoDsAiPaNeL - " + (titles[name] || name);
     for (const b of document.querySelectorAll(".tab")) b.setAttribute("aria-selected", String(b.dataset.tab === name));
     $("view-models").hidden = name !== "models";
     $("view-colab").hidden = name !== "colab";
     $("view-chat").hidden = name !== "chat";
     $("view-agents").hidden = name !== "agents";
+    $("view-mcp").hidden = name !== "mcp";
     $("view-monitor").hidden = name !== "monitor";
     $("view-settings").hidden = name !== "settings";
     $("view-getmore").hidden = name !== "getmore";
@@ -3457,6 +3669,14 @@ PANEL = r"""<!doctype html>
       if (agentsTimer) { clearInterval(agentsTimer); agentsTimer = null; }
       if (agentsLogTimer) { clearInterval(agentsLogTimer); agentsLogTimer = null; }
     }
+    if (name === "mcp") {
+      loadMcpPage();
+      if (!mcpTimer) mcpTimer = setInterval(() => { if (currentTab === "mcp") refreshMcp(); }, 2500);
+      if (!mcpLogTimer) mcpLogTimer = setInterval(() => { if (currentTab === "mcp") refreshMcpLog(); }, 5000);
+    } else {
+      if (mcpTimer) { clearInterval(mcpTimer); mcpTimer = null; }
+      if (mcpLogTimer) { clearInterval(mcpLogTimer); mcpLogTimer = null; }
+    }
     if (name === "monitor") pollMonitor();
     if (name === "models") refresh();
     if (name === "settings") loadSettingsPage();
@@ -3468,6 +3688,32 @@ PANEL = r"""<!doctype html>
     }
   }
   document.querySelectorAll(".tab").forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
+
+  $("mcp-refresh").onclick = () => { refreshMcp(); refreshMcpLog(); };
+  $("mcp-start").onclick = async () => {
+    const b = $("mcp-start"); b.disabled = true;
+    $("mcp-status").textContent = "Starting the MCP daemon...";
+    try {
+      await api("/api/mcp/start", { method: "POST" });
+      $("mcp-status").textContent = "Daemon started.";
+      await refreshMcp();
+    } catch (e) {
+      $("mcp-status").textContent = "Start failed: " + e.message;
+    }
+    b.disabled = false;
+  };
+  $("mcp-stop").onclick = async () => {
+    const b = $("mcp-stop"); b.disabled = true;
+    $("mcp-status").textContent = "Stopping the MCP daemon...";
+    try {
+      await api("/api/mcp/stop", { method: "POST" });
+      $("mcp-status").textContent = "Daemon stopped.";
+      await refreshMcp();
+    } catch (e) {
+      $("mcp-status").textContent = "Stop failed: " + e.message;
+    }
+    b.disabled = false;
+  };
 
   async function api(path, opts) {
     const r = await fetch(path, Object.assign({ cache: "no-store" }, opts || {}));
@@ -5984,6 +6230,10 @@ PANEL = r"""<!doctype html>
       $("ag-cfg-variant").value = ["high", "xhigh", "max", "low", "off"].indexOf(dv) >= 0 ? dv : "high";
       $("ag-cfg-wait").value = c.defaultWait ? "true" : "false";
       $("ag-cfg-enforce").value = c.enforceEdits ? "true" : "false";
+      $("ag-cfg-lifecycle").value = c.autoModelLifecycle === false ? "false" : "true";
+      const idle = Number(c.modelIdleStopMs != null ? c.modelIdleStopMs : 30000);
+      const idleOpt = [0, 15000, 30000, 60000, 300000].reduce((a, b) => Math.abs(b - idle) < Math.abs(a - idle) ? b : a);
+      $("ag-cfg-idle").value = String(idleOpt);
       badge.dataset.s = "ok"; badge.textContent = "ready";
       $("ag-cfg-status").textContent = "";
     } catch (e) {
@@ -6003,7 +6253,9 @@ PANEL = r"""<!doctype html>
         body: JSON.stringify({ defaultVariant: $("ag-cfg-variant").value,
                                maxConcurrent: Number($("ag-cfg-max").value),
                                defaultWait: $("ag-cfg-wait").value === "true",
-                               enforceEdits: $("ag-cfg-enforce").value === "true" }) });
+                               enforceEdits: $("ag-cfg-enforce").value === "true",
+                               autoModelLifecycle: $("ag-cfg-lifecycle").value === "true",
+                               modelIdleStopMs: Number($("ag-cfg-idle").value) }) });
       agCfg = agCfgOf(d);
       $("ag-cfg-badge").dataset.s = "ok"; $("ag-cfg-badge").textContent = "saved";
       $("ag-cfg-status").textContent = "Saved " + new Date().toLocaleTimeString() + ".";
@@ -6362,6 +6614,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
             return self._send(PANEL.encode(), "text/html; charset=utf-8")
+        if path == "/api/ping":
+            return self._json({"ok": True, "service": "bods-panel"})
         if path == "/api/models":
             hidden = load_hidden()
             out = []
@@ -6470,6 +6724,20 @@ class Handler(BaseHTTPRequestHandler):
             if self._mcp_disabled():
                 return
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if path == "/api/mcp/events":
+                try:
+                    limit = max(1, min(500, int((q.get("limit") or ["100"])[0])))
+                except (TypeError, ValueError):
+                    limit = 100
+                return self._json(mcp_events_payload(limit))
+            if path == "/api/mcp/output":
+                try:
+                    tail_n = max(1, min(1000, int((q.get("tail") or ["160"])[0])))
+                except (TypeError, ValueError):
+                    tail_n = 160
+                payload = mcp_logs_payload(tail_n)
+                payload["events_tail"] = tail_lines(MCP_EVENT_LOG, tail_n) or ""
+                return self._json(payload)
             if path == "/api/mcp/jobs":
                 try:
                     limit = max(1, min(200, int((q.get("limit") or ["50"])[0])))
@@ -6543,6 +6811,8 @@ class Handler(BaseHTTPRequestHandler):
             body = {}
         if not isinstance(body, dict):
             body = {}
+        if path == "/api/mcp/event":
+            return self._json({"ok": True, "event": mcp_event_add(body)})
         if path == "/api/chat":
             raw_msgs = body.get("messages")
             if not isinstance(raw_msgs, list):

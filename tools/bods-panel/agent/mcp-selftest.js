@@ -13,7 +13,12 @@ const EXPECTED = [
   'delegate_review',
   'delegate_parallel',
   'agent_status',
-  'agent_cancel'
+  'agent_cancel',
+  'model_status',
+  'start_model',
+  'stop_model',
+  'restart_model',
+  'open_basalt'
 ];
 
 const transport = new StdioClientTransport({
@@ -31,11 +36,11 @@ try {
   const names = (listed.tools || []).map((t) => t.name).sort();
   console.log('tools:', names.join(', '));
   const missing = EXPECTED.filter((n) => !names.includes(n));
-  if (names.length !== 7 || missing.length) {
-    console.error(`selftest FAILED: expected 7 tools, got ${names.length}${missing.length ? ', missing ' + missing.join(',') : ''}`);
+  if (names.length !== 12 || missing.length) {
+    console.error(`selftest FAILED: expected 12 tools, got ${names.length}${missing.length ? ', missing ' + missing.join(',') : ''}`);
     exitCode = 1;
   } else {
-    console.log('selftest tools OK (7)');
+    console.log('selftest tools OK (12)');
   }
   const status = await client.callTool({ name: 'agent_status', arguments: { limit: 1 } });
   const text = (status.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
